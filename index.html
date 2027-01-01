@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>MyWatch の声</title>
+<style>
+  body { margin: 0; background: #f4f1ea; color: #26302b; font: 17px/1.7 system-ui, sans-serif; }
+  main { max-width: 30rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  button { width: 100%; min-height: 3.5rem; margin: .4rem 0; border: 0; border-radius: .75rem;
+           background: #2f5d4a; color: #fff; font: inherit; font-weight: 600; }
+  button:disabled { background: #cfcdc4; color: #66695f; }
+  #message { min-height: 3.4em; margin: 0 0 .75rem; }
+  #message.bad { color: #a3281c; }
+  #bar { height: .9rem; margin: 1rem 0; border-radius: .45rem; background: #dedad0; overflow: hidden; }
+  #level { height: 100%; width: 0; background: #2f5d4a; }
+  dl { display: grid; grid-template-columns: 1fr auto; margin: 1rem 0; font-variant-numeric: tabular-nums; }
+  dd { margin: 0; text-align: right; }
+  audio { width: 100%; margin-top: .5rem; }
+  a { color: #2f5d4a; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MyWatch の声</h1>
+  <p id="message" role="status">「つなぐ」を押して、MyWatch を選んでください。</p>
+  <button id="connect">つなぐ</button>
+  <button id="record" disabled>声の受け取りを始める</button>
+  <div id="bar"><div id="level"></div></div>
+  <dl>
+    <dt>受け取った長さ</dt><dd id="seconds">0.0 秒</dd>
+    <dt>受け取った包み</dt><dd id="got">0 個</dd>
+    <dt>途中で抜けた包み</dt><dd id="lost">0 個</dd>
+  </dl>
+  <div id="result" hidden>
+    <audio id="player" controls></audio>
+    <p><a id="save" download="mywatch.wav">この声をファイルに保存する</a></p>
+  </div>
+  <p><small>声はこのページの中だけで扱い、どこにも送りません。画面を閉じると消えます。</small></p>
+</main>
+<script>
+const SERVICE = "7a0b1000-5c3e-4d2a-9f61-3b8e2c4d5f10";   // シャオの掲示板の置き場所
+const VOICE = "7a0b1002-5c3e-4d2a-9f61-3b8e2c4d5f10";     // 声の掲示板
+const RATE = 16000, SAMPLES = 320, PACKET = 165;
+const INDEX_MOVE = [-1, -1, -1, -1, 2, 4, 6, 8];
+const STEP_SIZE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+  50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+  253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+  1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+  3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+  11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
+const $ = id => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+let voice = null, recording = false, chunks = [], got = 0, lost = 0, next = null;
+let audioUrl = null, wakeLock = null;
+
+function say(text, bad = false) { $("message").textContent = text; $("message").className = bad ? "bad" : ""; }
+
+// 縮めた包みを、声の数字320個に戻す
+function unpack(view) {
+  let guess = view.getInt16(2, true), index = clamp(view.getUint8(4), 0, 88);
+  const out = new Int16Array(SAMPLES);
+  for (let i = 0; i < SAMPLES; i++) {
+    const byte = view.getUint8(5 + (i >> 1)), code = i & 1 ? byte >> 4 : byte & 15;
+    const step = STEP_SIZE[index];
+    let move = step >> 3;
+    if (code & 4) move += step;
+    if (code & 2) move += step >> 1;
+    if (code & 1) move += step >> 2;
+    guess = clamp(guess + (code & 8 ? -move : move), -32768, 32767);
+    index = clamp(index + INDEX_MOVE[code & 7], 0, 88);
+    out[i] = guess;
+  }
+  return out;
+}
+
+function show() {
+  $("seconds").textContent = (chunks.length * SAMPLES / RATE).toFixed(1) + " 秒";
+  $("got").textContent = got + " 個";
+  $("lost").textContent = lost + " 個";
+}
+
+function onPacket(event) {
+  if (!recording) return;
+  const view = event.target.value;
+  if (view.byteLength !== PACKET) {
+    say(`包みの大きさが違います（${view.byteLength} バイト）。この数字を教えてください。`, true);
+    return;
+  }
+  const number = view.getUint16(0, true);
+  const missing = next === null ? 0 : (number - next) & 0xffff;
+  if (missing > 0x7fff) return;                            // 古い番号は使わない
+  for (let i = 0; i < missing; i++) chunks.push(new Int16Array(SAMPLES));   // 抜けた所は無音
+  lost += missing;
+  next = (number + 1) & 0xffff;
+  const pcm = unpack(view);
+  chunks.push(pcm);
+  got++;
+  let peak = 0;
+  for (const s of pcm) peak = Math.max(peak, Math.abs(s));
+  $("level").style.width = Math.min(100, Math.sqrt(peak / 32768) * 100) + "%";
+  show();
+}
+
+// 声の数字を、どこでも再生できる WAV の形にする
+function makeWav() {
+  const bytes = chunks.length * SAMPLES * 2, view = new DataView(new ArrayBuffer(44 + bytes));
+  const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + bytes, true); text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, bytes, true);
+  let at = 44;
+  for (const chunk of chunks) for (const s of chunk) { view.setInt16(at, s, true); at += 2; }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+function finish() {
+  recording = false;
+  $("level").style.width = "0";
+  $("record").textContent = "声の受け取りを始める";
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+  if (!chunks.length) return false;
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = URL.createObjectURL(makeWav());
+  $("player").src = $("save").href = audioUrl;
+  $("result").hidden = false;
+  return true;
+}
+
+$("connect").onclick = async () => {
+  if (!navigator.bluetooth) { say("このブラウザでは Bluetooth を使えません。Pixel の Chrome で開いてください。", true); return; }
+  $("connect").disabled = true;
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    say("つないでいます…");
+    device.addEventListener("gattserverdisconnected", () => {
+      const kept = recording && finish();
+      voice = null;
+      $("record").disabled = true;
+      $("connect").disabled = false;
+      say("つなぎが切れました。" + (kept ? "ここまでの声は下で聞けます。" : "") + "もう一度「つなぐ」を押してください。", true);
+    }, { once: true });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    voice = await service.getCharacteristic(VOICE);
+    voice.addEventListener("characteristicvaluechanged", onPacket);
+    $("record").disabled = false;
+    say("つながりました。「声の受け取りを始める」を押して、話してください。");
+  } catch (e) {
+    $("connect").disabled = false;
+    say(e.name === "NotFoundError" && !voice && /cancel/i.test(e.message)
+      ? "選ばずに閉じました。もう一度「つなぐ」を押してください。"
+      : `つなげませんでした：${e.name} ${e.message}`, true);
+  }
+};
+
+$("record").onclick = async () => {
+  $("record").disabled = true;
+  try {
+    if (!recording) {
+      chunks = []; got = lost = 0; next = null; show();
+      $("result").hidden = true;
+      $("player").pause();
+      recording = true;
+      await voice.startNotifications();
+      try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+      $("record").textContent = "止める";
+      say("受け取っています。話してみてください。");
+    } else {
+      await voice.stopNotifications();
+      say(finish() ? "できました。下の再生ボタンで聞けます。" : "声が届きませんでした。", !chunks.length);
+    }
+  } catch (e) {
+    recording = false;
+    say(`うまくいきませんでした：${e.name} ${e.message}`, true);
+  }
+  $("record").disabled = !voice;
+};
+</script>
+</body>
+</html>
